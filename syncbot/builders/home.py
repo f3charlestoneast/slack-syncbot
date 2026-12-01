@@ -86,9 +86,18 @@ def _home_tab_content_hash(
     workspace_id = workspace_record.id
     workspace_name = (workspace_record.workspace_name or "") or ""
     permission_lists = tuple(helpers.user_permission_lists(workspace_record.team_id, user_id)) if user_id else ((), ())
+    has_user_token = helpers.has_user_token(workspace_record.team_id, user_id) if user_id else False
     role_sig = (is_manager, is_admin, extra_manager_ids)
+
     if not is_manager:
-        payload = (workspace_id, workspace_name, user_id or "", permission_lists, role_sig)
+        payload = (
+            workspace_id,
+            workspace_name,
+            user_id or "",
+            permission_lists,
+            has_user_token,
+            role_sig,
+        )
         return hashlib.sha256(repr(payload).encode()).hexdigest()
 
     reset_visible = helpers.is_db_reset_visible_for_workspace(workspace_record.team_id)
@@ -133,6 +142,7 @@ def _home_tab_content_hash(
         member_sigs.sort(key=lambda x: x[0])
         group_payload.append((group.id, len(members), len(syncs), tuple(sync_channel_tuples), tuple(member_sigs)))
     group_payload.sort(key=lambda x: x[0])
+
     payload = (
         workspace_id,
         workspace_name,
@@ -142,6 +152,7 @@ def _home_tab_content_hash(
         reset_visible,
         user_id or "",
         permission_lists,
+        has_user_token,
         role_sig,
     )
     return hashlib.sha256(repr(payload).encode()).hexdigest()

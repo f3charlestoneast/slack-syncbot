@@ -14,6 +14,14 @@ from slack import actions, orm
 
 _logger = logging.getLogger(__name__)
 
+ATTENDANCE_CHANNEL_IDS = frozenset(
+    {
+        "C0BT6TJ8327",  # Downrange
+        "C0BMKLCM3DK",  # Park West
+        "C0BTYDETK9R",  # backblasts
+    }
+)
+
 
 def handle_app_home_opened(
     body: dict,
@@ -168,6 +176,9 @@ def handle_member_joined_channel(
 
     own_user_id = helpers.get_own_bot_user_id(client, context)
     if user_id != own_user_id:
+        return
+
+    if channel_id in ATTENDANCE_CHANNEL_IDS:
         return
 
     any_sync_channel = DbManager.find_records(

@@ -21,7 +21,6 @@ import os
 import re
 from importlib.metadata import PackageNotFoundError, version
 
-from dotenv import load_dotenv
 
 try:
     __version__ = version("syncbot")
@@ -30,7 +29,6 @@ except PackageNotFoundError:
 
 # Load .env before any other app imports so env vars are available everywhere.
 # In production (Lambda) there is no .env file and this is a harmless no-op.
-load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -51,7 +49,7 @@ from constants import (
     LOCAL_DEVELOPMENT,
     validate_config,
 )
-from db import initialize_database
+from db import DbManager, initialize_database, schemas
 from federation.api import dispatch_federation_request
 from helpers import (
     capture_public_base,
@@ -61,6 +59,14 @@ from helpers import (
     get_team_id_from_body,
 )
 from helpers.oauth import capture_public_base_from_lambda_event
+from helpers.attendance import (
+    find_workspace_pax,
+    get_attendance_for_user,
+    get_attendance_leaderboard,
+    get_attendance_stats,
+    get_downrange_attendance,
+)
+
 from logger import (
     configure_logging,
     emit_metric,
@@ -68,7 +74,7 @@ from logger import (
     set_correlation_id,
 )
 from routing import MAIN_MAPPER, VIEW_ACK_MAPPER, VIEW_MAPPER
-
+from quotes.caddyshack import find_quote, list_quotes, random_quote
 _SENSITIVE_KEYS = frozenset(
     {
         "token",
@@ -113,6 +119,12 @@ app = App(
     oauth_flow=get_oauth_flow(),
 )
 
+slack_request_handler = (
+    SlackRequestHandler(app=app)
+    if SlackRequestHandler is not None
+    else None
+)
+
 
 @app.middleware
 def _capture_public_base_url(req, resp, next):
@@ -120,6 +132,7 @@ def _capture_public_base_url(req, resp, next):
     capture_public_base(getattr(req, "headers", None), req.context)
     return next()
 
+import json
 
 def handler(event: dict, context: dict) -> dict:
     """AWS Lambda entry point.
@@ -139,7 +152,16 @@ def handler(event: dict, context: dict) -> dict:
             "body": json.dumps({"status": "ok", "action": "migrate"}),
         }
 
+
     if event.get("source") in ("aws.scheduler", "aws.events"):
+        if slack_request_handler is not None:
+            lazy_runner = app.listener_runner.lazy_listener_runner
+
+            if getattr(lazy_runner, "lambda_client", None) is None:
+                import boto3
+
+                lazy_runner.lambda_client = boto3.client("lambda")
+
         return {
             "statusCode": 200,
             "headers": {"Content-Type": "application/json"},
@@ -157,15 +179,31 @@ def handler(event: dict, context: dict) -> dict:
             }
         return _lambda_federation_handler(event)
 
-    if _lambda_http_method(event) == "GET" and path not in ("/slack/install", "/slack/oauth_redirect"):
-        # Bolt's Lambda adapter treats every GET as OAuth install. A browser
-        # favicon hit after /slack/install would issue a new state cookie and
-        # the real callback would fail with invalid_browser.
+    if SlackRequestHandler is None:
+        raise RuntimeError(
+            "AWS Lambda adapter is unavailable (boto3 / slack_bolt.adapter.aws_lambda missing). "
+            "handler() is only for Lambda; use python app.py for Cloud Run."
+        )
+
+
+    if _lambda_http_method(event) == "GET":
+        if path.startswith("/slack/install"):
+            return slack_request_handler.handle(event, context)
+        if path.startswith("/slack/oauth_redirect"):
+            return slack_request_handler.handle(event, context)
         return {
             "statusCode": 404,
             "headers": {"Content-Type": "text/plain;charset=utf-8"},
             "body": "Not Found",
         }
+
+    capture_public_base(event.get("headers") or {})
+
+    # Handle OAuth redirect
+    if event.get("rawPath") == "/slack/oauth_redirect":
+        return slack_request_handler.handle(event, context)
+
+    return _as_function_url_response(slack_request_handler.handle(event, context))
 
     capture_public_base(event.get("headers") or {})
 
@@ -175,7 +213,11 @@ def handler(event: dict, context: dict) -> dict:
             "handler() is only for Lambda; use python app.py for Cloud Run."
         )
 
-    slack_request_handler = SlackRequestHandler(app=app)
+
+    # Handle OAuth redirect
+    if event.get("rawPath") == "/slack/oauth_redirect":
+        return slack_request_handler.handle(event, context)
+
     return _as_function_url_response(slack_request_handler.handle(event, context))
 
 
@@ -365,8 +407,242 @@ else:
         "ack": lambda ack: ack(),
         "lazy": [main_response],
     }
+@app.command("/syncbot")
+def handle_syncbot_command(ack, body, logger, respond):
+    command_text = (body.get("text") or "").strip()
+    logger.info("SyncBot slash command received")
+
+    if not command_text:
+        ack("SyncBot command received!")
+        return
+
+    parts = command_text.split(maxsplit=1)
+
+    if parts[0].lower() != "caddyshack":
+        ack(f"Unknown SyncBot option: {parts[0]}")
+        return
+
+    if len(parts) == 1:
+        quote = random_quote()
+        ack()
+        respond(quote["text"], response_type="in_channel")
+        return
+
+    search_term = parts[1].strip()
+
+    if search_term.lower() == "list":
+        names = list_quotes()
+        ack("Caddyshack quotes:\n• " + "\n• ".join(names))
+        return
+
+    quote = find_quote(search_term)
+
+    if quote:
+        ack()
+        respond(quote["text"], response_type="in_channel")
+    else:
+        ack(f"No Caddyshack quote found for: {search_term}")
+
+def ack_attendance_command(ack):
+    """Acknowledge /attendance immediately so Slack does not time out."""
+    ack()
+
+
+def handle_attendance_command(body, logger, respond):
+    command_text = (body.get("text") or "").strip().lower()
+    logger.info("Attendance slash command received")
+
+    if not command_text or command_text == "help":
+        respond(
+            "📊 *SyncBot Attendance*\n\n"
+            "Available commands:\n"
+            "• `/attendance me` — View your attendance\n"
+            "• `/attendance leaderboard` — View the PAX leaderboard\n"
+            "• `/attendance stats` — View workspace attendance statistics\n"
+            "• `/attendance dr` — View Downrange activity\n"
+            "• `/attendance help` — Show this menu",
+            response_type="ephemeral",
+        )
+        return
+
+    if command_text == "me":
+        team_id = body.get("team_id")
+        slack_user_id = body.get("user_id")
+
+        workspace = DbManager.get_record(schemas.Workspace, team_id)
+
+        if workspace is None:
+            respond(
+                "❌ I couldn't find this workspace in SyncBot.",
+                response_type="ephemeral",
+            )
+            return
+
+        records = get_attendance_for_user(
+            workspace_id=workspace.id,
+            slack_user_id=slack_user_id,
+            limit=10,
+        )
+
+        if not records:
+            respond(
+                "👤 *Your Attendance*\n\n"
+                "No attendance records found yet.",
+                response_type="ephemeral",
+            )
+            return
+
+        total_posts = len(records)
+        q_count = sum(1 for entry, _event in records if entry.is_q)
+        dr_count = sum(
+            1 for _entry, event in records if event.event_type == "dr"
+        )
+
+        recent_lines = []
+        for _entry, event in records[:5]:
+            event_name = event.ao_name or "Unknown AO"
+            event_type = " 📫 DR" if event.event_type == "dr" else ""
+            recent_lines.append(
+                f"• {event.event_date:%Y-%m-%d} — {event_name}{event_type}"
+            )
+
+        respond(
+            "👤 *Your Attendance*\n\n"
+            f"*Posts:* {total_posts}\n"
+            f"*Qs:* {q_count}\n"
+            f"*Downrange:* {dr_count}\n\n"
+            "*Recent Attendance:*\n"
+            + "\n".join(recent_lines),
+            response_type="ephemeral",
+        )
+        return
+
+    if command_text == "leaderboard":
+        team_id = body.get("team_id")
+
+        workspace = DbManager.get_record(schemas.Workspace, team_id)
+
+        if workspace is None:
+            respond(
+                "❌ I couldn't find this workspace in SyncBot.",
+                response_type="ephemeral",
+            )
+            return
+
+        leaderboard = get_attendance_leaderboard(
+            workspace_id=workspace.id,
+            limit=10,
+        )
+
+        if not leaderboard:
+            respond(
+                "🏆 *Attendance Leaderboard*\n\n"
+                "No attendance records found yet.",
+                response_type="ephemeral",
+            )
+            return
+
+        leaderboard_lines = []
+
+        for rank, (_slack_user_id, display_name, post_count) in enumerate(
+            leaderboard,
+            start=1,
+        ):
+            pax_name = display_name or "Unknown PAX"
+            leaderboard_lines.append(
+                f"*{rank}.* {pax_name} — {post_count} posts"
+            )
+
+        respond(
+            "🏆 *Attendance Leaderboard*\n\n"
+            + "\n".join(leaderboard_lines),
+            response_type="ephemeral",
+        )
+        return
+
+    if command_text == "stats":
+        team_id = body.get("team_id")
+
+        workspace = DbManager.get_record(schemas.Workspace, team_id)
+
+        if workspace is None:
+            respond(
+                "❌ I couldn't find this workspace in SyncBot.",
+                response_type="ephemeral",
+            )
+            return
+
+        stats = get_attendance_stats(
+            workspace_id=workspace.id,
+        )
+
+        respond(
+            "📊 *Workspace Attendance Statistics*\n\n"
+            f"*Workout Events:* {stats['total_events']}\n"
+            f"*Attendance Entries:* {stats['total_entries']}\n"
+            f"*Unique PAX:* {stats['unique_pax']}\n"
+            f"*Q Posts:* {stats['q_posts']}\n"
+            f"*Downrange:* {stats['downrange_entries']}",
+            response_type="ephemeral",
+        )
+        return
+
+    if command_text == "dr":
+        team_id = body.get("team_id")
+
+        workspace = DbManager.get_record(schemas.Workspace, team_id)
+
+        if workspace is None:
+            respond(
+                "❌ I couldn't find this workspace in SyncBot.",
+                response_type="ephemeral",
+            )
+            return
+
+        dr_records = get_downrange_attendance(
+            workspace_id=workspace.id,
+            limit=10,
+        )
+
+        if not dr_records:
+            respond(
+                "📫 *Downrange Attendance*\n\n"
+                "No Downrange attendance records found yet.",
+                response_type="ephemeral",
+            )
+            return
+
+        dr_lines = []
+
+        for entry, event in dr_records:
+            pax_name = entry.display_name or "Unknown PAX"
+            event_name = event.ao_name or "Unknown AO"
+
+            dr_lines.append(
+                f"• {event.event_date:%Y-%m-%d} — "
+                f"*{pax_name}* — {event_name}"
+            )
+
+        respond(
+            "📫 *Downrange Attendance*\n\n"
+            + "\n".join(dr_lines),
+            response_type="ephemeral",
+        )
+        return
+
+    respond(
+        f"❓ Unknown attendance option: `{command_text}`\n"
+        "Try `/attendance help`.",
+        response_type="ephemeral",
+    )
+
+app.command("/attendance")(
+    ack=ack_attendance_command,
+    lazy=[handle_attendance_command],
+)
 
 MATCH_ALL_PATTERN = re.compile(".*")
+app.command(MATCH_ALL_PATTERN)(*ARGS, **LAZY_KWARGS)
 app.event(MATCH_ALL_PATTERN)(*ARGS, **LAZY_KWARGS)
 app.action(MATCH_ALL_PATTERN)(*ARGS, **LAZY_KWARGS)
 if LOCAL_DEVELOPMENT:

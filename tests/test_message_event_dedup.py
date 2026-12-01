@@ -415,6 +415,30 @@ class TestRespondToMessageEventDedup:
         mock_new.assert_not_called()
         assert "files" not in build_fc.call_args.args[0]["event"]
 
+    def test_thread_file_share_upload_false_empty_text_keeps_files(self):
+        body = _message_body(event_id="")
+        body["event"]["subtype"] = "file_share"
+        body["event"]["upload"] = False
+        body["event"]["text"] = ""
+        body["event"]["ts"] = "1234567890.000002"
+        body["event"]["thread_ts"] = "1234567890.000001"
+        body["event"]["files"] = [{"id": "F_GIF"}]
+
+        with (
+            patch("handlers.message._is_own_bot_message", return_value=False),
+            patch("handlers.message._handle_new_post") as mock_new,
+            patch("handlers.message._handle_thread_reply") as mock_reply,
+            patch(
+                "handlers.message._build_file_context",
+                return_value=([], [{"path": "/tmp/test.gif", "name": "test.gif"}]),
+            ) as build_fc,
+        ):
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+
+        mock_reply.assert_called_once()
+        mock_new.assert_not_called()
+        assert build_fc.call_args.args[0]["event"]["files"] == [{"id": "F_GIF"}]
+
     def test_thread_file_share_upload_false_not_skipped_as_file_echo(self):
         body = _message_body(event_id="")
         body["event"]["subtype"] = "file_share"

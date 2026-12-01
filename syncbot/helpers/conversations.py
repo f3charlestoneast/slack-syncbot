@@ -198,7 +198,7 @@ def needs_user_authorization(team_id: str | None, user_id: str | None) -> bool:
     we added later.
     """
     _already, needed = user_permission_lists(team_id, user_id)
-    return bool(needed)
+    return bool(needed) or not has_user_token(team_id, user_id)
 
 
 def _clean_token(token) -> str | None:

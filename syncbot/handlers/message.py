@@ -11,10 +11,28 @@ import helpers
 from db import DbManager, schemas
 from db.event_claims import run_claimed
 from handlers._common import EventContext
+from helpers.attendance import (
+    add_attendance_entry,
+    create_attendance_event,
+    find_workspace_pax,
+    parse_downrange_post,
+    parse_local_backblast,
+)
+
 from logger import emit_metric, log_sync
 from slack import orm
 
 _logger = logging.getLogger(__name__)
+
+DR_CHANNEL_ID = "C0BT6TJ8327"
+
+ATTENDANCE_CHANNEL_IDS = frozenset(
+    {
+        "C0BT6TJ8327",  # Downrange
+        "C0BMKLCM3DK",  # Park West
+        "C0BTYDETK9R",  # backblasts
+    }
+)
 
 
 def _is_thread_reply(ts: str | None, thread_ts: str | None) -> bool:
@@ -197,23 +215,137 @@ def _handle_new_post(
     """Publish a brand-new top-level message through the target pipeline."""
     channel_id = ctx["channel_id"]
     user_id = ctx["user_id"]
-    source_records = helpers.get_channel_memberships(channel_id)
-    source_sync_channel = helpers.get_origin_sync_channel(channel_id)
-    source_workspace = (
-        next(
-            (workspace for sync_channel, workspace in source_records if sync_channel.id == source_sync_channel.id),
-            None,
+
+    if channel_id in ATTENDANCE_CHANNEL_IDS:
+        team_id = ctx.get("team_id")
+        source_workspace = (
+            DbManager.get_record(schemas.Workspace, team_id)
+            if team_id
+            else None
         )
-        if source_sync_channel
-        else None
-    )
-    if not source_sync_channel or not source_workspace:
+        source_sync_channel = None
+        source_records = []
+    else:
+        source_records = helpers.get_channel_memberships(channel_id)
+        source_sync_channel = helpers.get_origin_sync_channel(channel_id)
+        source_workspace = (
+            next(
+                (
+                    workspace
+                    for sync_channel, workspace in source_records
+                    if sync_channel.id == source_sync_channel.id
+                ),
+                None,
+            )
+            if source_sync_channel
+            else None
+        )
+
+    if not source_workspace:
+        helpers.cleanup_temp_files(None, direct_files)
+        return
+
+    if channel_id not in ATTENDANCE_CHANNEL_IDS and not source_sync_channel:
+        helpers.cleanup_temp_files(None, direct_files)
+        return
+
+    if channel_id == DR_CHANNEL_ID:
+        parsed_dr = parse_downrange_post(ctx.get("msg_text") or "")
+        source_ts = helpers.safe_get(body, "event", "ts")
+        if parsed_dr and source_ts:
+            pax = find_workspace_pax(
+                workspace_id=source_workspace.id,
+                pax_name=parsed_dr["pax_name"],
+            )
+
+            if pax is not None:
+                attendance_event = create_attendance_event(
+                    workspace_id=source_workspace.id,
+                    source_channel_id=channel_id,
+                    source_message_ts=source_ts,
+                    event_date=parsed_dr["event_date"],
+                    ao_name=parsed_dr["ao_name"],
+                    event_type=parsed_dr["event_type"],
+                    q_slack_user_id=(
+                        pax.slack_user_id if parsed_dr["is_q"] else None
+                    ),
+                )
+
+                add_attendance_entry(
+                    attendance_event_id=attendance_event.id,
+                    workspace_id=source_workspace.id,
+                    slack_user_id=pax.slack_user_id,
+                    display_name=(
+                        pax.display_name
+                        or pax.real_name
+                        or parsed_dr["pax_name"]
+                    ),
+                    is_q=parsed_dr["is_q"],
+                )
+            else:
+                logger.warning(
+                    "Downrange PAX could not be matched: %s",
+                    parsed_dr["pax_name"],
+                )
+
+        helpers.cleanup_temp_files(None, direct_files)
+        return
+
+    if channel_id in ATTENDANCE_CHANNEL_IDS:
+        parsed_local = parse_local_backblast(ctx.get("msg_text") or "")
+        source_ts = helpers.safe_get(body, "event", "ts")
+
+        if parsed_local and source_ts:
+            q_user_ids = parsed_local["q_user_ids"]
+
+            attendance_event = create_attendance_event(
+                workspace_id=source_workspace.id,
+                source_channel_id=channel_id,
+                source_message_ts=source_ts,
+                event_date=parsed_local["event_date"],
+                ao_name=parsed_local["ao_name"],
+                event_type=parsed_local["event_type"],
+                q_slack_user_id=(
+                    next(iter(q_user_ids))
+                    if q_user_ids
+                    else None
+                ),
+            )
+
+            for pax_user_id in parsed_local["pax_user_ids"]:
+                directory_records = DbManager.find_records(
+                    schemas.UserDirectory,
+                    [
+                        schemas.UserDirectory.workspace_id
+                        == source_workspace.id,
+                        schemas.UserDirectory.slack_user_id
+                        == pax_user_id,
+                        schemas.UserDirectory.deleted_at.is_(None),
+                    ],
+                )
+
+                pax = directory_records[0] if directory_records else None
+
+                add_attendance_entry(
+                    attendance_event_id=attendance_event.id,
+                    workspace_id=source_workspace.id,
+                    slack_user_id=pax_user_id,
+                    display_name=(
+                        pax.display_name
+                        or pax.real_name
+                        if pax is not None
+                        else pax_user_id
+                    ),
+                    is_q=pax_user_id in q_user_ids,
+                )
+
         helpers.cleanup_temp_files(None, direct_files)
         return
 
     user_name, user_profile_url = (
         helpers.get_user_info(client, user_id) if user_id else helpers.get_bot_info_from_event(body)
     )
+
     post_uuid = uuid.uuid4().hex
     source_ts = helpers.safe_get(body, "event", "ts")
     envelope = helpers.build_envelope(
@@ -576,14 +708,25 @@ def respond_to_message_event(
         user_id = ctx.get("user_id")
         ts = ctx.get("ts")
         team_id = ctx.get("team_id")
-        if not helpers.channel_has_membership(channel_id):
+        if (
+            channel_id not in ATTENDANCE_CHANNEL_IDS
+            and not helpers.channel_has_membership(channel_id)
+        ):
             _leave_unconfigured_channel(client, channel_id, user_id, logger)
             return
 
         is_reply = bool(ctx.get("thread_ts"))
         event = body.get("event") if isinstance(body.get("event"), dict) else {}
         is_new_file_share = helpers.event_is_new_file_share(event)
-        this_message_files = bool(event_files) and (is_new_file_share or not is_reply)
+        file_only_thread_share = (
+            bool(event_files)
+            and is_reply
+            and event_subtype == "file_share"
+            and not (ctx.get("msg_text") or "").strip()
+        )
+        this_message_files = bool(event_files) and (
+            is_new_file_share or not is_reply or file_only_thread_share
+        )
         trace = {
             "channel": channel_id,
             "subtype": event_subtype,
@@ -637,7 +780,10 @@ def respond_to_message_event(
         if is_create and helpers.post_meta_exists_for_channel_ts(channel_id, ts):
             log_sync("message_skip", reason="copy_exists", **trace)
             return
-        if not helpers.origin_publishes_anywhere(channel_id):
+        if (
+            channel_id not in ATTENDANCE_CHANNEL_IDS
+            and not helpers.origin_publishes_anywhere(channel_id)
+        ):
             log_sync("message_skip", reason="not_publishing", **trace)
             return
 

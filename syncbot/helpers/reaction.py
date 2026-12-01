@@ -14,7 +14,7 @@ from helpers.conversations import get_user_token
 from helpers.core import safe_get
 from helpers.encryption import decrypt_bot_token
 from helpers.reaction_notice import build_reaction_notice_post_id, delete_notices_for_unreact
-from helpers.slack_api import slack_error_code
+from helpers.slack_api import get_own_bot_user_id, slack_error_code
 from helpers.sync_participation import channel_subscribes
 from helpers.user_action_echo import post_meta_ts, reaction_echo_fingerprint, remember_user_action, slack_message_ts
 
@@ -54,6 +54,7 @@ def _mapped_user_for_target(
         return None
 
     existing = get_mapped_target_user_id(source_user_id, source_workspace_id, target_workspace_id)
+
     if existing:
         return existing
 
@@ -294,6 +295,79 @@ def _apply_direct_reaction(
         )
         return "failed", None
 
+def _apply_bot_direct_reaction(
+    *,
+    action: str,
+    reaction: str,
+    target_workspace: schemas.Workspace,
+    channel_id: str,
+    target_ts: str,
+    target_bot_client,
+) -> tuple[ApplyResult, schemas.PostMeta | None]:
+    """Direct reaction fallback using the destination workspace bot token."""
+    client = target_bot_client()
+
+    try:
+        if action == "add":
+            client.reactions_add(
+                channel=channel_id,
+                timestamp=target_ts,
+                name=reaction,
+            )
+        else:
+            client.reactions_remove(
+                channel=channel_id,
+                timestamp=target_ts,
+                name=reaction,
+            )
+
+        bot_user_id = get_own_bot_user_id(client)
+
+        _remember_native_reaction(
+            team_id=target_workspace.team_id,
+            user_id=bot_user_id,
+            action=action,
+            channel_id=channel_id,
+            target_ts=target_ts,
+            reaction=reaction,
+        )
+
+        _logger.info(
+            "reaction_bot_direct_applied",
+            extra={
+                "target_team_id": target_workspace.team_id,
+                "channel_id": channel_id,
+                "action": action,
+                "reaction": reaction,
+            },
+        )
+
+        return "direct", None
+
+    except SlackApiError as exc:
+        error_code = _slack_error_code(exc)
+
+        if action == "add" and error_code in _IDEMPOTENT_ADD_ERRORS:
+            return "direct", None
+
+        if action == "remove" and error_code == "no_reaction":
+            return "skipped", None
+
+        if error_code == "invalid_name":
+            return "skipped", None
+
+        _logger.warning(
+            "reaction_bot_direct_failed",
+            extra={
+                "target_team_id": target_workspace.team_id,
+                "channel_id": channel_id,
+                "action": action,
+                "reaction": reaction,
+                "error": error_code or str(exc),
+            },
+        )
+
+        return "failed", None
 
 def _apply_hybrid_reaction(
     *,
@@ -426,6 +500,21 @@ def apply_reaction_to_target(
         author_is_mapped = True
     user_token = get_user_token(target_workspace.team_id, resolved_user)
 
+    _logger.warning(
+        "reaction_direct_diagnostic",
+        extra={
+            "source_user_id": source_user_id,
+            "source_workspace_id": source_workspace_id,
+            "target_team_id": target_workspace.team_id,
+            "target_channel_id": channel_id,
+            "resolved_user": resolved_user,
+            "has_user_token": bool(user_token),
+            "reaction_style": style,
+            "reaction": reaction,
+        },
+    )
+    needs_bot_direct = not user_token
+
     if user_token and style in (constants.REACTION_STYLE_DIRECT_ONLY, constants.REACTION_STYLE_THREADED_AND_DIRECT):
         direct = _apply_direct_reaction(
             action=action,
@@ -443,6 +532,27 @@ def apply_reaction_to_target(
         )
         if direct is not None:
             return direct
+
+        needs_bot_direct = True
+
+    if not user_token and style in (
+        constants.REACTION_STYLE_DIRECT_ONLY,
+        constants.REACTION_STYLE_THREADED_AND_DIRECT,
+    ):
+        bot_direct = _apply_bot_direct_reaction(
+            action=action,
+            reaction=reaction,
+            target_workspace=target_workspace,
+            channel_id=channel_id,
+            target_ts=target_ts,
+            target_bot_client=target_bot_client,
+        )
+
+        if bot_direct[0] in ("direct", "skipped"):
+            return bot_direct
+
+        if style == constants.REACTION_STYLE_DIRECT_ONLY:
+            return bot_direct
 
     return _apply_hybrid_reaction(
         action=action,
